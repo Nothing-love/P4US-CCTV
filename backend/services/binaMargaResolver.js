@@ -56,15 +56,14 @@ function norm(s) {
   return String(s || '').toLowerCase().replace(/cctv_\w+/g, '').replace(/[^a-z0-9]/g, '');
 }
 
+// Tiap <source> dipasangkan dgn <h5> pertama SESUDAHNYA (bukan zip dua daftar:
+// halaman punya <h5> lain, dan judul kadang diikuti <br><small>…</small>).
 function parsePage(html) {
-  const srcs = [...html.matchAll(/jmlive\.jasamarga\.com\/hls\/(\d+)\/([0-9a-f-]+)\/index\.m3u8/g)];
-  const caps = [...html.matchAll(/<h5[^>]*>\s*([^<]+?)\s*<\/h5>/gi)].map((m) => m[1].replace(/\s+/g, ' ').trim());
-  const n = Math.min(srcs.length, caps.length);
-  const out = [];
-  for (let i = 0; i < n; i++) {
-    out.push({ name: caps[i], url: `https://jmlive.jasamarga.com/hls/${srcs[i][1]}/${srcs[i][2]}/index.m3u8` });
-  }
-  return out;
+  const re = /jmlive\.jasamarga\.com\/hls\/(\d+)\/([0-9a-f-]+)\/index\.m3u8(?:(?!jmlive\.)[\s\S])*?<h5[^>]*>\s*([^<]+?)\s*</g;
+  return [...html.matchAll(re)].map((m) => ({
+    name: m[3].replace(/\s+/g, ' ').trim(),
+    url: `https://jmlive.jasamarga.com/hls/${m[1]}/${m[2]}/index.m3u8`,
+  }));
 }
 
 async function fetchRuas(ruas) {
