@@ -13,6 +13,7 @@ const jmliveResolver = require('../services/jmliveResolver');
 const k3iResolver = require('../services/k3iResolver');
 const binaMargaResolver = require('../services/binaMargaResolver');
 const samarindaResolver = require('../services/samarindaResolver');
+const semarangResolver = require('../services/semarangResolver');
 
 const router = express.Router();
 
@@ -343,6 +344,10 @@ router.get('/info/:cameraId', authenticate, async (req, res) => {
       // URL embed dgn ID LIVE terkini agar tak hitam keesokan hari.
       const fresh = await samarindaResolver.resolveEmbedById(camera.id);
       if (fresh && fresh !== camera.link) camera = { ...camera, link: fresh };
+    } else if (/^semarang_/.test(camera.id)) {
+      // UUID stream Semarang berganti → pakai URL terkini dari portalnya.
+      const fresh = await semarangResolver.resolveById(camera.id);
+      if (fresh) camera = { ...camera, link: fresh };
     }
   } catch { /* resolver gagal → pakai URL katalog apa adanya */ }
 

@@ -148,6 +148,8 @@ function start() {
   try { require('./services/binaMargaResolver').prewarm(); } catch {}
   // Panaskan juga cache ID live YouTube Samarinda (ID berganti tiap hari).
   try { require('./services/samarindaResolver').prewarm(); } catch {}
+  // UUID stream Semarang berganti: segarkan URL-nya di DB sekarang & berkala.
+  try { require('./services/semarangResolver').start(); } catch {}
   // Koordinat K3I dikunci: sync otomatis dimatikan agar posisi tidak berubah.
   // Re-sync manual masih bisa lewat endpoint admin bila sewaktu-waktu diperlukan.
   const { ffmpegAvailable } = require('./services/ffmpegCheck');
