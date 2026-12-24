@@ -26,7 +26,15 @@ async function apiFetch(path, options = {}) {
   return res.json();
 }
 
-async function refreshToken() {
+// Refresh token hanya berlaku sekali: beberapa slot yang kena TOKEN_EXPIRED
+// bersamaan harus berbagi satu refresh, kalau tidak yang kedua ditolak → logout.
+let refreshing = null;
+function refreshToken() {
+  if (!refreshing) refreshing = doRefreshToken().finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+async function doRefreshToken() {
   const refresh = localStorage.getItem('p4us_refresh');
   if (!refresh) return false;
 

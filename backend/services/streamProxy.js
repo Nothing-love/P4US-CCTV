@@ -5,7 +5,10 @@
  * This avoids browser CORS restrictions and hides source credentials.
  */
 const axios = require('axios');
+const http = require('http');
+const https = require('https');
 const net = require('net');
+const { pipeline } = require('stream');
 const k3iBridge = require('./k3iBridge');
 
 const HTTP_TIMEOUT = 8000;
@@ -15,6 +18,19 @@ const RTSP_TIMEOUT = 5000;
 // Simple in-memory cache for master playlists (avoids duplicate fetch within 2s)
 const playlistCache = new Map();
 const CACHE_TTL = 2000;
+
+// URL playlist memuat token/UUID yang berganti → tanpa ini Map tumbuh terus.
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, e] of playlistCache) if (now - e.ts > CACHE_TTL) playlistCache.delete(k);
+}, 60_000).unref();
+
+// Pakai ulang koneksi ke sumber: segmen datang tiap 2-6 dtk, dan jabat tangan
+// TLS baru tiap segmen memperlambat pemuatan.
+const agents = {
+  httpAgent: new http.Agent({ keepAlive: true, keepAliveMsecs: 10_000, timeout: 30_000 }),
+  httpsAgent: new https.Agent({ keepAlive: true, keepAliveMsecs: 10_000, timeout: 30_000 }),
+};
 
 function getCached(key) {
   const entry = playlistCache.get(key);
@@ -57,10 +73,16 @@ function storeHostCookie(host, setCookie) {
 // bila cookie lama ternyata basi (balas kosong) ia buang lalu ambil sesi baru.
 async function fetchUpstream(url, { headers = {}, responseType = 'text', timeout = HTTP_TIMEOUT } = {}) {
   const host = new URL(url).hostname;
-  const isText = responseType !== 'arraybuffer';
-  const get = (cookie) => axios.get(url, {
-    timeout, responseType, maxRedirects: 3, validateStatus: (s) => s < 500,
+  const isText = responseType === 'text';
+  const once = (cookie) => axios.get(url, {
+    ...agents, timeout, responseType, maxRedirects: 3, validateStatus: (s) => s < 500,
     headers: cookie ? { ...headers, Cookie: cookie } : { ...headers },
+  });
+  // Koneksi putus sesaat (reset, DNS sibuk) → ulangi sekali. Timeout tidak
+  // diulang: sudah menunggu lama, biar pemutar yang memutuskan.
+  const get = (cookie) => once(cookie).catch((e) => {
+    if (e.response || e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT') throw e;
+    return once(cookie);
   });
   const empty = (r) => isText && (!r.data || (typeof r.data === 'string' && r.data.trim() === ''));
 
@@ -182,7 +204,7 @@ async function proxyHLS(req, res) {
 
     const upstream = await fetchUpstream(targetUrl, {
       headers: reqHeaders,
-      responseType: isSegment ? 'arraybuffer' : 'text',
+      responseType: isSegment ? 'stream' : 'text',
       timeout: isSegment ? SEGMENT_TIMEOUT : HTTP_TIMEOUT,
     });
 
@@ -191,6 +213,7 @@ async function proxyHLS(req, res) {
     if (upstream.status === 401 && k3i) k3iBridge.invalidate();
 
     if (upstream.status !== 200) {
+      if (isSegment) upstream.data.destroy();
       return res.status(upstream.status).json({ error: `Upstream returned ${upstream.status}` });
     }
 
@@ -200,7 +223,11 @@ async function proxyHLS(req, res) {
         'Cache-Control': 'no-store',
         'Access-Control-Allow-Origin': '*',
       });
-      return res.send(Buffer.from(upstream.data));
+      const { 'content-length': length, 'content-encoding': encoding } = upstream.headers;
+      if (length && !encoding) res.set('Content-Length', length);
+      // Diteruskan sambil diterima: video mulai dimuat tanpa menunggu segmen utuh,
+      // dan unduhan dari sumber berhenti bila penonton menutup kamera.
+      return pipeline(upstream.data, res, () => {});
     }
 
     // Rewrite M3U8 playlist so all URLs pass through this proxy

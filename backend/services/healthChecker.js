@@ -9,9 +9,11 @@ const { checkStreamHealth } = require('./streamProxy');
 // bukan ~80+ menit. Status jadi lebih cepat akurat (tak lama "basi").
 const BATCH_SIZE = 100;
 const INTERVAL_MS = 30_000;
+const CONCURRENCY = 30;   // sisakan DNS & jaringan untuk penonton
 
 let offset = 0;
 let timer = null;
+let running = false;      // batch lambat tak boleh menumpuk dgn batch berikutnya
 
 async function checkBatch() {
   let db;
@@ -46,25 +48,33 @@ async function checkBatch() {
     WHERE id = ?
   `);
 
-  const results = await Promise.allSettled(
-    cameras.map(async (cam) => {
-      const { status, latencyMs } = await checkStreamHealth(cam.link, cam.link_type);
-      update.run(status, status, latencyMs, cam.id);
-    })
-  );
+  let errors = 0;
+  const queue = [...cameras];
+  await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+    for (let cam = queue.shift(); cam; cam = queue.shift()) {
+      try {
+        const { status, latencyMs } = await checkStreamHealth(cam.link, cam.link_type);
+        update.run(status, status, latencyMs, cam.id);
+      } catch { errors++; }
+    }
+  }));
 
   offset += BATCH_SIZE;
 
-  const errors = results.filter(r => r.status === 'rejected').length;
   if (errors > 0) console.warn(`HealthChecker: ${errors} checks failed in this batch`);
 }
 
 function startHealthChecker() {
   if (timer) return;
+  const tick = () => {
+    if (running) return;
+    running = true;
+    checkBatch().catch(console.error).finally(() => { running = false; });
+  };
   // Stagger first check by 5s to let DB init finish
   setTimeout(() => {
-    checkBatch().catch(console.error);
-    timer = setInterval(() => checkBatch().catch(console.error), INTERVAL_MS);
+    tick();
+    timer = setInterval(tick, INTERVAL_MS);
   }, 5000);
 }
 

@@ -18,11 +18,15 @@ module.exports = {
       instances: 1,
       autorestart: true,
       watch: false,
-      max_memory_restart: '600M',
+      // Restart karena memori memutus semua penonton; 600M terlalu mudah tercapai.
+      max_memory_restart: '2G',
       kill_timeout: 5000,
       env: {
         NODE_ENV: 'production',
         PORT: 6969,
+        // Bawaan 4 thread dipakai bersama DNS + baca file: health-check ribuan
+        // host bisa membuat stream penonton mengantre.
+        UV_THREADPOOL_SIZE: 32,
       },
       error_file: 'backend/logs/pm2-error.log',
       out_file: 'backend/logs/pm2-out.log',

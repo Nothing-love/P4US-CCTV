@@ -86,7 +86,7 @@ function tryTranscode(link, encode) {
     let codecStr = '-', ff = 'dilewati (TCP mati)';
     if (ms < 0) { tally.mati++; }
     else {
-      const pr = transcoder.probeVideoCodec(c.link, { rtsp: true });
+      const pr = await transcoder.probeVideoCodec(c.link, { rtsp: true });
       codecStr = `${pr.codec || '?'}/${pr.pixFmt || '?'}`;
       if (pr.authFailed) { ff = 'GAGAL (AUTH 401)'; tally.auth++; }
       else {

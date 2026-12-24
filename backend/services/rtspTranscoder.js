@@ -7,7 +7,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
+const { spawn, spawnSync, execFile } = require('child_process');
 const config = require('../config');
 
 const OUTPUT_ROOT = path.join(os.tmpdir(), 'p4us-hls');
@@ -62,7 +62,7 @@ const BROWSER_SAFE_PIXFMT = /^(yuv420p|yuvj420p)$/;
  * <video>. Bila di-"stream copy" ke HLS, playlist valid terbentuk (seolah online)
  * tapi gambar HITAM. Dengan tahu codec+pix_fmt, pemanggil memaksa re-encode.
  */
-function probeVideoCodec(inputUrl, { rtsp = true, timeoutMs = 6000 } = {}) {
+async function probeVideoCodec(inputUrl, { rtsp = true, timeoutMs = 6000 } = {}) {
   if (codecCache.has(inputUrl)) return codecCache.get(inputUrl);
 
   const args = [];
@@ -70,19 +70,21 @@ function probeVideoCodec(inputUrl, { rtsp = true, timeoutMs = 6000 } = {}) {
   args.push('-i', inputUrl, '-select_streams', 'v:0',
     '-show_entries', 'stream=codec_name,pix_fmt', '-of', 'default=nw=1:nk=1', '-v', 'error');
 
-  let codec = null, pixFmt = null, authFailed = false;
-  try {
-    const r = spawnSync(ffprobePath, args, { timeout: timeoutMs + 3000, encoding: 'utf8' });
-    const errOut = String(r.stderr || '').toLowerCase();
-    if (/401|unauthorized|authorization failed|403/.test(errOut)) authFailed = true;
-    const lines = String(r.stdout || '').trim().toLowerCase().split('\n').map((s) => s.trim()).filter(Boolean);
-    // Urutan default: codec_name lalu pix_fmt.
-    const raw = lines[0] || '';
-    if (/h264|avc/.test(raw)) codec = 'h264';
-    else if (/hevc|h265/.test(raw)) codec = 'h265';
-    else if (raw) codec = raw;
-    if (lines[1]) pixFmt = lines[1];
-  } catch { /* ffprobe tak ada / timeout → null */ }
+  let codec = null, pixFmt = null;
+  // HARUS asinkron: versi spawnSync membekukan SELURUH server (semua stream &
+  // halaman) selama satu kamera lambat di-probe. Gagal/timeout → output kosong.
+  const { stdout, stderr } = await new Promise((resolve) => {
+    execFile(ffprobePath, args, { timeout: timeoutMs + 3000, killSignal: 'SIGKILL' },
+      (_err, out, errOut) => resolve({ stdout: String(out || ''), stderr: String(errOut || '') }));
+  });
+  const authFailed = /401|unauthorized|authorization failed|403/.test(stderr.toLowerCase());
+  const lines = stdout.trim().toLowerCase().split('\n').map((s) => s.trim()).filter(Boolean);
+  // Urutan default: codec_name lalu pix_fmt.
+  const raw = lines[0] || '';
+  if (/h264|avc/.test(raw)) codec = 'h264';
+  else if (/hevc|h265/.test(raw)) codec = 'h265';
+  else if (raw) codec = raw;
+  if (lines[1]) pixFmt = lines[1];
 
   const playable = codec === 'h264' && !!pixFmt && BROWSER_SAFE_PIXFMT.test(pixFmt);
   const result = { codec, pixFmt, playable, authFailed };
@@ -126,6 +128,10 @@ function buildArgs(inputUrl, dir, { rtsp, encode }) {
     '-hls_time', '2',
     '-hls_list_size', '6',
     '-hls_flags', 'delete_segments+append_list+omit_endlist',
+    // Simpan beberapa segmen lama agar klien yang tertinggal tak kena 404.
+    '-hls_delete_threshold', '5',
+    // Nomor segmen terus naik walau ffmpeg di-restart (bukan mulai 0 lagi).
+    '-hls_start_number_source', 'epoch',
     '-hls_segment_type', 'mpegts',
     '-hls_segment_filename', path.join(dir, 'seg_%03d.ts'),
     path.join(dir, 'index.m3u8'),
@@ -168,12 +174,7 @@ function startSession(cameraId, inputUrl, opts = {}) {
     }
   });
 
-  proc.on('exit', () => {
-    if (sessions.get(cameraId)?.proc === proc && !session.copyFailed) {
-      sessions.delete(cameraId);
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  onProcEnd(cameraId, session, proc);
 
   return { playlist: path.join(dir, 'index.m3u8'), dir, reused: false };
 }
@@ -187,13 +188,23 @@ function restartWithEncode(cameraId) {
     { stdio: ['ignore', 'ignore', 'ignore'] });
   session.proc = proc;
   session.lastAccess = Date.now();
-  proc.on('exit', () => {
-    if (sessions.get(cameraId)?.proc === proc) {
-      sessions.delete(cameraId);
-      fs.rmSync(session.dir, { recursive: true, force: true });
-    }
-  });
+  onProcEnd(cameraId, session, proc);
 }
+
+// ffmpeg berhenti (kamera putus dll) → buang sesinya, termasuk sesi re-encode,
+// supaya permintaan berikutnya memulai yang baru dan tidak menyajikan playlist
+// beku. Tanpa listener 'error', ffmpeg yang gagal dijalankan mematikan server.
+function onProcEnd(cameraId, session, proc) {
+  const end = () => {
+    if (sessions.get(cameraId)?.proc !== proc) return;
+    sessions.delete(cameraId);
+    fs.rm(session.dir, { recursive: true, force: true }, () => {});
+  };
+  proc.on('exit', end);
+  proc.on('error', end);
+}
+
+function hasSession(cameraId) { return sessions.has(cameraId); }
 
 function touch(cameraId) {
   const s = sessions.get(cameraId);
@@ -241,4 +252,4 @@ process.on('exit', shutdown);
 process.on('SIGINT', () => { shutdown(); process.exit(0); });
 process.on('SIGTERM', () => { shutdown(); process.exit(0); });
 
-module.exports = { startSession, stopSession, touch, waitForPlaylist, sessionDir, probeVideoCodec, rtspTimeoutArgs, getFfmpegMajor };
+module.exports = { hasSession, startSession, stopSession, touch, waitForPlaylist, sessionDir, probeVideoCodec, rtspTimeoutArgs, getFfmpegMajor };

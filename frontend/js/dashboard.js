@@ -408,13 +408,19 @@ async function addCameraToSlot(cameraId, slotIdx, isAuto = false) {
 
   try {
     const info = await api.get(`/api/stream/info/${cameraId}`);
-    await api.put(`/api/cameras/slots/${slotIdx + 1}`, { cameraId });
+    // Menyimpan slot tak boleh menggagalkan video; auto-retry tak perlu menyimpan.
+    if (!isAuto) api.put(`/api/cameras/slots/${slotIdx + 1}`, { cameraId }).catch(() => {});
+    if (state.slots[slotIdx]?.camera !== cam) return;   // slot sudah diganti saat menunggu
     mountVideoStream(slotIdx, cam, info);
     // Jika slot ini sedang aktif (mis. mengganti kamera mati), segarkan panel PTZ
     // agar menampilkan kamera baru, bukan kamera lama.
     if (slotIdx === state.activeSlot) updatePtzPanel(state.slots[slotIdx]);
   } catch (err) {
-    showSlotError(slotIdx, err.message);
+    if (state.slots[slotIdx]?.camera !== cam) return;
+    // TypeError dari fetch = server tak terjangkau (mati/restart/jaringan putus).
+    const offline = err instanceof TypeError;
+    if (offline) slotRetry.count[slotIdx] = 0;          // terus coba tiap 10 dtk
+    showSlotError(slotIdx, offline ? 'Server P4US tidak terhubung' : err.message);
     state.slots[slotIdx] = null;
   }
 }
@@ -437,7 +443,8 @@ function renderEmptySlot(idx) {
 // ── Auto-recovery per slot ──────────────────────────────────────────────────
 // Stream bisa gagal sesaat (rate-limit transien, UUID jmlive berputar, upstream
 // goyang). Alih-alih menunggu user reload/klik, pasang ulang OTOMATIS (ambil
-// /info segar) dgn backoff, dibatasi agar tak loop pada kamera yg benar mati.
+// /info segar) dgn jeda makin panjang (maks 60 dtk) dan tanpa menyerah: layar
+// pantau harus pulih sendiri saat kamera/server hidup lagi.
 const slotRetry = { count: {}, timer: {} };
 function cancelSlotRetry(idx) {
   if (slotRetry.timer[idx]) { clearTimeout(slotRetry.timer[idx]); delete slotRetry.timer[idx]; }
@@ -446,8 +453,7 @@ function scheduleSlotRetry(idx, camId) {
   cancelSlotRetry(idx);
   const n = (slotRetry.count[idx] || 0) + 1;
   slotRetry.count[idx] = n;
-  if (n > 6) return false;                               // menyerah → tombol manual
-  const delay = Math.min(10000 + (n - 1) * 5000, 30000); // 10,15,20,25,30,30 dtk
+  const delay = Math.min(10000 + (n - 1) * 5000, 60000); // 10,15,20,… 60 dtk
   slotRetry.timer[idx] = setTimeout(() => {
     delete slotRetry.timer[idx];
     if (!state.slots[idx]) addCameraToSlot(camId, idx, true); // hanya bila slot masih kosong
@@ -464,7 +470,7 @@ function showSlotError(idx, msg) {
   state.slots[idx] = null;
   if (state.activeSlot === idx) { updatePtzPanel(null); }
 
-  // Jadwalkan pemasangan ulang otomatis (bila belum menyerah).
+  // Jadwalkan pemasangan ulang otomatis.
   const willRetry = cam ? scheduleSlotRetry(idx, cam.id) : false;
 
   const el = document.getElementById(`slot-${idx}`);
@@ -615,13 +621,16 @@ function mountVideoStream(idx, cam, info) {
   let hlsInstance = null;
 
   if (Hls.isSupported()) {
-    const token = localStorage.getItem('p4us_token');
     const hls = new Hls({
       enableWorker: true,
-      lowLatencyMode: true,
-      maxBufferLength: 8,
-      maxMaxBufferLength: 15,
-      backBufferLength: 8,
+      // Utamakan kelancaran: main ±4 segmen di belakang siaran dan simpan buffer
+      // lebih panjang, supaya jeda jaringan sesaat tidak menghentikan gambar.
+      lowLatencyMode: false,
+      liveSyncDurationCount: 4,
+      liveMaxLatencyDurationCount: 12,
+      maxBufferLength: 30,
+      maxMaxBufferLength: 60,
+      backBufferLength: 10,
       startLevel: -1,
       debug: false,
       // Transcode butuh beberapa detik untuk playlist pertama. Server sudah
@@ -632,6 +641,8 @@ function mountVideoStream(idx, cam, info) {
       // Direct (CORS-open) streams are fetched straight from the source, so
       // don't attach our own Authorization header; only proxied URLs need it.
       xhrSetup(xhr) {
+        // Dibaca tiap permintaan: token bisa diperbarui saat stream berjalan.
+        const token = localStorage.getItem('p4us_token');
         if (!direct && token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
       },
     });
@@ -642,17 +653,20 @@ function mountVideoStream(idx, cam, info) {
       markCameraAlive(cam);   // stream valid → tandai online (status real)
     });
     let netRetries = 0, mediaRecovered = false;
+    // Jatah pemulihan berlaku per gangguan, bukan seumur stream.
+    hls.on(Hls.Events.FRAG_BUFFERED, () => { netRetries = 0; });
     hls.on(Hls.Events.ERROR, (_, data) => {
       if (!data.fatal) return;
       // Server sudah memastikan kamera takkan keluar gambar → jangan retry,
       // langsung tampilkan pesan (hemat waktu, tak ada spinner berkepanjangan).
       //   503 = tak terjangkau (port mati)   502 = kredensial/channel ditolak
-      const code = data.response && data.response.code;
+      // Hanya berlaku utk /transcode; 502/503 dari proxy HLS = gangguan sesaat.
+      const code = /\/api\/stream\/transcode\//.test(streamUrl) && data.response && data.response.code;
       if (code === 503) { try { hls.destroy(); } catch {} return failover(idx, cam, info, 'Kamera tidak terjangkau dari server'); }
       if (code === 502) { try { hls.destroy(); } catch {} return failover(idx, cam, info, 'Kredensial/channel kamera ditolak (401)'); }
-      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 2) {
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 4 && hls.levels?.length) {
         netRetries++;
-        setTimeout(() => { try { hls.startLoad(); } catch {} }, 1000);
+        setTimeout(() => { try { hls.startLoad(); } catch {} }, 1000 * netRetries);
       } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecovered) {
         mediaRecovered = true;
         try { hls.recoverMediaError(); } catch { hls.destroy(); failover(idx, cam, info, data.details || 'media error'); }
@@ -670,7 +684,7 @@ function mountVideoStream(idx, cam, info) {
     return;
   }
 
-  if (state.slots[idx]) state.slots[idx].hls = hlsInstance;
+  if (state.slots[idx]) Object.assign(state.slots[idx], { hls: hlsInstance, video, info });
 
   slotEl.innerHTML = '';
   slotEl.appendChild(video);
@@ -688,6 +702,19 @@ function mountVideoStream(idx, cam, info) {
 
   renderSlotOverlay(idx, cam);
 }
+
+// Pengawas gambar beku: stream bisa berhenti tanpa error apa pun dari hls.js.
+// Gambar diam 20 dtk → pasang ulang kamera itu.
+setInterval(() => {
+  state.slots.forEach((slot, idx) => {
+    if (!slot?.video) return;
+    const t = slot.video.currentTime;
+    if (document.hidden || t !== slot.lastTime) { slot.lastTime = t; slot.stuck = 0; return; }
+    slot.stuck = (slot.stuck || 0) + 1;
+    if (slot.stuck === 2) slot.video.play().catch(() => {});
+    if (slot.stuck >= 4) failover(idx, slot.camera, slot.info, 'Gambar berhenti');
+  });
+}, 5000);
 
 // Indikator "memuat" per-slot (spinner + teks) di atas <video> yang masih hitam.
 function setSlotLoading(idx, text) {

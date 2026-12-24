@@ -28,7 +28,7 @@ function isCorsOpenHost(host) {
 const codecCache = new Map();
 async function detectCodec(link) {
   if (codecCache.has(link)) return codecCache.get(link);
-  let codec = 'unknown';
+  let codec = 'unknown', answered = false;
   try {
     const r = await axios.get(link, {
       timeout: 8000,
@@ -36,10 +36,11 @@ async function detectCodec(link) {
       validateStatus: (s) => s < 500,
     });
     const body = String(r.data || '');
+    answered = r.status === 200;
     if (/avc1/i.test(body)) codec = 'h264';          // prefer H.264 if present
     else if (/hvc1|hev1/i.test(body)) codec = 'h265';
   } catch { /* leave unknown */ }
-  codecCache.set(link, codec);
+  if (answered) codecCache.set(link, codec);   // gangguan sesaat jangan diingat selamanya
   return codec;
 }
 
@@ -97,7 +98,7 @@ router.get('/hls', authenticate, proxyHLS);
 router.get('/transcode/:cameraId/:file', authenticate, async (req, res) => {
   const { cameraId, file } = req.params;
 
-  if (!/^(index\.m3u8|seg_\d{3}\.ts)$/.test(file)) {
+  if (!/^(index\.m3u8|seg_\d{3,}\.ts)$/.test(file)) {
     return res.status(400).json({ error: 'Invalid file' });
   }
   if (!ffmpegAvailable()) {
@@ -116,7 +117,12 @@ router.get('/transcode/:cameraId/:file', authenticate, async (req, res) => {
     return res.status(400).json({ error: 'Sumber tidak bisa di-transcode' });
   }
 
-  if (file === 'index.m3u8') {
+  if (file === 'index.m3u8' && transcoder.hasSession(cameraId)) {
+    // Sesi sudah jalan: playlist diminta ulang tiap ~2 dtk, jangan cek port &
+    // probe kamera lagi (menambah koneksi ke kamera dan bisa salah vonis mati).
+    transcoder.touch(cameraId);
+    await transcoder.waitForPlaylist(cameraId);
+  } else if (file === 'index.m3u8') {
     // FAST-FAIL: kamera RTSP yang portnya tak terjangkau (mis. IP privat 10.x
     // dari server publik) jangan ditunggu sampai timeout transcode ~20 dtk.
     // Cek TCP 3 dtk dulu; kalau mati, langsung balas error → frontend cepat
@@ -136,7 +142,7 @@ router.get('/transcode/:cameraId/:file', authenticate, async (req, res) => {
     if (isRtsp) {
       // Copy hanya bila terbukti H.264 + pix_fmt aman-browser; selain itu
       // (H.265, 4:2:2/10-bit, atau tak terdeteksi) re-encode agar tak hitam.
-      const probe = transcoder.probeVideoCodec(camera.link, { rtsp: true });
+      const probe = await transcoder.probeVideoCodec(camera.link, { rtsp: true });
       // Kredensial/channel ditolak (401/403) → tak akan pernah keluar gambar.
       // Fail cepat dgn pesan jelas, jangan biarkan spinner berputar.
       if (probe.authFailed) {
@@ -156,16 +162,19 @@ router.get('/transcode/:cameraId/:file', authenticate, async (req, res) => {
 
   const dir = transcoder.sessionDir(cameraId);
   const target = path.join(dir, file);
-  if (!target.startsWith(dir) || !fs.existsSync(target)) {
-    return res.status(404).json({ error: 'Segment not ready' });
-  }
+  if (!target.startsWith(dir)) return res.status(404).json({ error: 'Segment not ready' });
+  // Dibaca utuh (bukan existsSync + createReadStream): ffmpeg bisa menghapus
+  // segmen di antaranya, dan error stream tanpa listener mematikan server.
+  let data;
+  try { data = await fs.promises.readFile(target); }
+  catch { return res.status(404).json({ error: 'Segment not ready' }); }
 
   res.set({
     'Content-Type': file.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp2t',
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
   });
-  fs.createReadStream(target).pipe(res);
+  res.send(data);
 });
 
 // GET /api/stream/mjpeg?url=ENCODED_URL

@@ -40,7 +40,7 @@ function ver(bin) {
   console.log('url :', mask(cam.link));
 
   console.log('\n=== PROBE (probeVideoCodec) ===');
-  const p = transcoder.probeVideoCodec(cam.link, { rtsp: true });
+  const p = await transcoder.probeVideoCodec(cam.link, { rtsp: true });
   console.log(JSON.stringify(p));
 
   console.log('\n=== TRANSCODE 4 dtk (args PERSIS aplikasi) + STDERR ffmpeg ===');

@@ -153,6 +153,8 @@ function start() {
   // Koordinat K3I dikunci: sync otomatis dimatikan agar posisi tidak berubah.
   // Re-sync manual masih bisa lewat endpoint admin bila sewaktu-waktu diperlukan.
   const { ffmpegAvailable } = require('./services/ffmpegCheck');
+  // Deteksi versi FFmpeg (sinkron) sekarang, bukan saat penonton membuka kamera.
+  if (ffmpegAvailable()) require('./services/rtspTranscoder').getFfmpegMajor();
   app.listen(config.port, () => {
     console.log(`\nP4US CCTV running → http://localhost:${config.port}`);
     console.log(`Environment: ${config.nodeEnv}`);
