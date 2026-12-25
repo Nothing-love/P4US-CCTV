@@ -19,9 +19,9 @@ async function checkBatch() {
   let db;
   try { db = getDb(); } catch { return; } // DB not ready yet
 
-  // Cek kamera HLS/M3U8 (fetch playlist) DAN RTSP (cek TCP keterjangkauan).
-  // Kredensial, bila ada, sudah menyatu di link. RTSP memakai cek TCP ringan
-  // (checkStreamHealth → checkRtspReachable) supaya status online/offline NYATA,
+  // Cek kamera HLS/M3U8 (fetch playlist) DAN RTSP (tanya videonya).
+  // Kredensial, bila ada, sudah menyatu di link. RTSP memakai cek ringan
+  // (checkStreamHealth → rtspCheck) supaya status online/offline NYATA,
   // bukan selalu UNKNOWN. INTERNAL_PRIVATE tetap dilewati (host privat yang,
   // dari luar jaringan server, memang tak terjangkau — cegah vonis DEAD massal).
   const cameras = db.prepare(`

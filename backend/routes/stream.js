@@ -3,7 +3,8 @@ const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const { authenticate, authenticateMedia, requireRole } = require('../middleware/authMiddleware');
-const { proxyHLS, checkRtspReachable } = require('../services/streamProxy');
+const { proxyHLS } = require('../services/streamProxy');
+const { checkRtsp } = require('../services/rtspCheck');
 const { createRateLimiter } = require('../middleware/rateLimiter');
 const { getDb } = require('../db/database');
 const { ffmpegAvailable } = require('../services/ffmpegCheck');
@@ -96,6 +97,11 @@ router.get('/hls', authenticate, proxyHLS);
 // decode (e.g. Bali Tower H.265). FFmpeg outputs browser-friendly H.264 HLS.
 // GET /api/stream/transcode/:cameraId/index.m3u8   → playlist
 // GET /api/stream/transcode/:cameraId/:segment.ts  → segment
+const RTSP_ERRORS = {
+  AUTH: 'Kamera menolak sandi (401)',
+  NO_STREAM: 'Kamera menyala tapi videonya tidak ada',
+  UNREACHABLE: 'Kamera tidak menjawab',
+};
 router.get('/transcode/:cameraId/:file', authenticate, async (req, res) => {
   const { cameraId, file } = req.params;
 
@@ -128,32 +134,18 @@ router.get('/transcode/:cameraId/:file', authenticate, async (req, res) => {
     transcoder.touch(cameraId);
     await transcoder.waitForPlaylist(cameraId);
   } else if (file === 'index.m3u8') {
-    // FAST-FAIL: kamera RTSP yang portnya tak terjangkau (mis. IP privat 10.x
-    // dari server publik) jangan ditunggu sampai timeout transcode ~20 dtk.
-    // Cek TCP 3 dtk dulu; kalau mati, langsung balas error → frontend cepat
-    // tampilkan pesan, bukan spinner berkepanjangan.
+    // HLS yang sampai di sini codec-nya tak bisa diputar browser → re-encode.
+    // RTSP: tanya kameranya dulu. H.264 cukup disalin (ringan); selain itu
+    // re-encode. Kamera yang menolak/bungkam langsung dijawab & ditandai mati,
+    // bukan dibiarkan sampai pemutar menyerah (manifestLoadTimeOut).
+    let encode = true;
     if (isRtsp) {
-      const reach = await checkRtspReachable(camera.link, 3000);
-      if (reach.status === 'DEAD') {
-        return res.status(503).json({ error: 'Kamera tidak terjangkau dari server', code: 'UNREACHABLE' });
+      const cam = await checkRtsp(camera.link, 5000);
+      if (cam.status === 'DEAD') {
+        getDb().prepare("UPDATE cameras SET health_status = 'DEAD', last_checked = unixepoch() WHERE id = ?").run(cameraId);
+        return res.status(503).json({ error: RTSP_ERRORS[cam.reason] });
       }
-    }
-    // Tentukan apakah perlu re-encode ke H.264:
-    //  - HLS di sini = codec browser tak bisa putar (mis. H.265) → selalu encode.
-    //  - RTSP = probe codec dulu. H.264 → stream-copy (ringan). H.265/lainnya/
-    //    tak terdeteksi → re-encode, supaya tidak keluar LAYAR HITAM (browser
-    //    tak bisa dekode H.265 walau playlist-nya valid).
-    let encode = isHls;
-    if (isRtsp) {
-      // Copy hanya bila terbukti H.264 + pix_fmt aman-browser; selain itu
-      // (H.265, 4:2:2/10-bit, atau tak terdeteksi) re-encode agar tak hitam.
-      const probe = await transcoder.probeVideoCodec(camera.link, { rtsp: true });
-      // Kredensial/channel ditolak (401/403) → tak akan pernah keluar gambar.
-      // Fail cepat dgn pesan jelas, jangan biarkan spinner berputar.
-      if (probe.authFailed) {
-        return res.status(502).json({ error: 'Kredensial kamera ditolak (401) — cek user/sandi atau channel', code: 'AUTH_FAILED' });
-      }
-      encode = !probe.playable;
+      encode = !cam.copy;
     }
     transcoder.startSession(cameraId, camera.link, { rtsp: isRtsp, encode });
     const ready = await transcoder.waitForPlaylist(cameraId);
@@ -317,8 +309,9 @@ router.get('/info/:cameraId', authenticate, async (req, res) => {
   const base = `${req.protocol}://${req.get('host')}`;
   const hevc = req.query.hevc === '1';   // browser penonton bisa memutar H.265
 
-  // Kamera K3I: minta URL putar ke K3I seperti portalnya. Gagal → kamera lama
-  // masih punya link katalog sendiri (di bawah); kamera khusus K3I tidak.
+  // Kamera K3I: minta URL putar ke K3I seperti portalnya. Bila K3I bilang kamera
+  // mati, link RTSP lama juga takkan jalan. Link katalog (di bawah) hanya dicoba
+  // bila yang bermasalah sesi/API K3I-nya, atau sumbernya bukan RTSP.
   if (camera.k3i_id) {
     try {
       const s = await k3iStream.get(camera.k3i_id, { fresh: true });
@@ -330,7 +323,8 @@ router.get('/info/:cameraId', authenticate, async (req, res) => {
         });
       }
     } catch (err) {
-      if (camera.link_type === 'K3I') return res.status(503).json({ error: err.message });
+      const camDown = [404, 502].includes(err.status) && camera.link_type === 'RTSP';
+      if (camera.link_type === 'K3I' || camDown) return res.status(503).json({ error: err.message });
     }
   }
 

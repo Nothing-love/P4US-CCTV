@@ -635,9 +635,9 @@ function mountVideoStream(idx, cam, info) {
       backBufferLength: 10,
       startLevel: -1,
       debug: false,
-      // Transcode butuh beberapa detik untuk playlist pertama. Server sudah
-      // fast-fail kamera tak terjangkau (3 dtk), jadi timeout cukup pendek.
-      manifestLoadingTimeOut: 14000,
+      // Harus lebih lama dari batas server: transcode = cek kamera 5 dtk +
+      // ffmpeg 12 dtk; proxy = 12 dtk.
+      manifestLoadingTimeOut: /\/transcode\//.test(streamUrl) ? 20000 : 15000,
       manifestLoadingMaxRetry: 1,
       manifestLoadingRetryDelay: 1500,
       // Direct (CORS-open) streams are fetched straight from the source, so
@@ -661,11 +661,13 @@ function mountVideoStream(idx, cam, info) {
       if (!data.fatal) return;
       // Server sudah memastikan kamera takkan keluar gambar → jangan retry,
       // langsung tampilkan pesan (hemat waktu, tak ada spinner berkepanjangan).
-      //   503 = tak terjangkau (port mati)   502 = kredensial/channel ditolak
-      // Hanya berlaku utk /transcode; 502/503 dari proxy HLS = gangguan sesaat.
-      const code = /\/api\/stream\/transcode\//.test(streamUrl) && data.response && data.response.code;
-      if (code === 503) { try { hls.destroy(); } catch {} return failover(idx, cam, info, 'Kamera tidak terjangkau dari server'); }
-      if (code === 502) { try { hls.destroy(); } catch {} return failover(idx, cam, info, 'Kredensial/channel kamera ditolak (401)'); }
+      // Hanya berlaku utk /transcode; 503 dari proxy HLS = gangguan sesaat.
+      if (/\/api\/stream\/transcode\//.test(streamUrl) && data.response?.code === 503) {
+        let msg = 'Kamera tidak menjawab';
+        try { msg = JSON.parse(data.networkDetails.responseText).error || msg; } catch {}
+        try { hls.destroy(); } catch {}
+        return failover(idx, cam, info, msg);
+      }
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 4 && hls.levels?.length) {
         netRetries++;
         setTimeout(() => { try { hls.startLoad(); } catch {} }, 1000 * netRetries);

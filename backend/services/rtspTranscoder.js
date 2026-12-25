@@ -7,7 +7,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn, spawnSync, execFile } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const config = require('../config');
 
 const OUTPUT_ROOT = path.join(os.tmpdir(), 'p4us-hls');
@@ -16,9 +16,6 @@ const START_TIMEOUT_MS = 12_000;  // give ffmpeg this long to produce a playlist
 
 // cameraId -> { proc, dir, lastAccess, ready, startedAt }
 const sessions = new Map();
-
-// Path ffprobe diturunkan dari ffmpegPath (...\ffmpeg(.exe) → ...\ffprobe(.exe)).
-const ffprobePath = config.ffmpegPath.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
 
 // Versi mayor FFmpeg (dideteksi sekali, di-cache). PENTING untuk timeout RTSP:
 // di FFmpeg < 5, opsi socket-timeout bernama `-stimeout`; `-timeout` di sana
@@ -39,57 +36,6 @@ function getFfmpegMajor() {
 function rtspTimeoutArgs(microseconds) {
   const opt = getFfmpegMajor() >= 5 ? '-timeout' : '-stimeout';
   return [opt, String(microseconds)];
-}
-
-// Cache codec per URL input (codec kamera jarang berubah). Hanya hasil POSITIF
-// yang di-cache; hasil null (kamera offline saat probe) dibiarkan agar dicoba
-// lagi nanti.
-const codecCache = new Map();
-
-// pix_fmt yang bisa didekode <video> browser via stream-copy (8-bit 4:2:0).
-// yuv422p/yuv444p/10-bit (yuv420p10le dll) TIDAK → harus re-encode.
-const BROWSER_SAFE_PIXFMT = /^(yuv420p|yuvj420p)$/;
-
-/**
- * Probe codec + pix_fmt video stream pertama via ffprobe.
- * @returns {{codec:string|null, pixFmt:string|null, playable:boolean}}
- *   playable = true hanya bila H.264 DAN pix_fmt aman-browser (bisa di-copy).
- *   Bila probe gagal (kamera offline), codec=null & playable=false → pemanggil
- *   sebaiknya re-encode (lebih aman daripada copy yang berisiko hitam).
- *
- * PENTING untuk layar hitam: banyak kamera IP (Hikvision/Dahua) memakai H.265
- * (HEVC) — atau H.264 profil tinggi (4:2:2 / 10-bit) — yang TIDAK bisa didekode
- * <video>. Bila di-"stream copy" ke HLS, playlist valid terbentuk (seolah online)
- * tapi gambar HITAM. Dengan tahu codec+pix_fmt, pemanggil memaksa re-encode.
- */
-async function probeVideoCodec(inputUrl, { rtsp = true, timeoutMs = 6000 } = {}) {
-  if (codecCache.has(inputUrl)) return codecCache.get(inputUrl);
-
-  const args = [];
-  if (rtsp) args.push('-rtsp_transport', 'tcp', ...rtspTimeoutArgs(timeoutMs * 1000));
-  args.push('-i', inputUrl, '-select_streams', 'v:0',
-    '-show_entries', 'stream=codec_name,pix_fmt', '-of', 'default=nw=1:nk=1', '-v', 'error');
-
-  let codec = null, pixFmt = null;
-  // HARUS asinkron: versi spawnSync membekukan SELURUH server (semua stream &
-  // halaman) selama satu kamera lambat di-probe. Gagal/timeout → output kosong.
-  const { stdout, stderr } = await new Promise((resolve) => {
-    execFile(ffprobePath, args, { timeout: timeoutMs + 3000, killSignal: 'SIGKILL' },
-      (_err, out, errOut) => resolve({ stdout: String(out || ''), stderr: String(errOut || '') }));
-  });
-  const authFailed = /401|unauthorized|authorization failed|403/.test(stderr.toLowerCase());
-  const lines = stdout.trim().toLowerCase().split('\n').map((s) => s.trim()).filter(Boolean);
-  // Urutan default: codec_name lalu pix_fmt.
-  const raw = lines[0] || '';
-  if (/h264|avc/.test(raw)) codec = 'h264';
-  else if (/hevc|h265/.test(raw)) codec = 'h265';
-  else if (raw) codec = raw;
-  if (lines[1]) pixFmt = lines[1];
-
-  const playable = codec === 'h264' && !!pixFmt && BROWSER_SAFE_PIXFMT.test(pixFmt);
-  const result = { codec, pixFmt, playable, authFailed };
-  if (codec) codecCache.set(inputUrl, result); // cache hanya hasil positif (bukan auth-fail)
-  return result;
 }
 
 function ensureRoot() {
@@ -252,4 +198,4 @@ process.on('exit', shutdown);
 process.on('SIGINT', () => { shutdown(); process.exit(0); });
 process.on('SIGTERM', () => { shutdown(); process.exit(0); });
 
-module.exports = { hasSession, startSession, stopSession, touch, waitForPlaylist, sessionDir, probeVideoCodec, rtspTimeoutArgs, getFfmpegMajor };
+module.exports = { hasSession, startSession, stopSession, touch, waitForPlaylist, sessionDir, getFfmpegMajor };
