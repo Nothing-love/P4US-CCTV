@@ -112,6 +112,9 @@ function initDatabase() {
   // Migration: ruas identifier for jmlive UUID resolver (trafik.live API param "r")
   try { db.exec('ALTER TABLE cameras ADD COLUMN jm_ruas TEXT'); } catch { /* already exists */ }
 
+  // Migration: id kamera di katalog K3I (pemutaran & status lewat K3I)
+  try { db.exec('ALTER TABLE cameras ADD COLUMN k3i_id TEXT'); } catch { /* already exists */ }
+
   // Migration: widen the slot range from 1-6 to 1-8 (grid now supports 8).
   const slotSchema = db.prepare("SELECT sql FROM sqlite_master WHERE name='user_camera_slots'").get();
   if (slotSchema && slotSchema.sql.includes('BETWEEN 1 AND 6')) {

@@ -150,8 +150,8 @@ function start() {
   try { require('./services/samarindaResolver').prewarm(); } catch {}
   // UUID stream Semarang berganti: segarkan URL-nya di DB sekarang & berkala.
   try { require('./services/semarangResolver').start(); } catch {}
-  // Koordinat K3I dikunci: sync otomatis dimatikan agar posisi tidak berubah.
-  // Re-sync manual masih bisa lewat endpoint admin bila sewaktu-waktu diperlukan.
+  // Status kamera K3I disegarkan berkala selama sesi hasil Sync K3I masih berlaku.
+  try { require('./services/k3iSync').start(); } catch {}
   const { ffmpegAvailable } = require('./services/ffmpegCheck');
   // Deteksi versi FFmpeg (sinkron) sekarang, bukan saat penonton membuka kamera.
   if (ffmpegAvailable()) require('./services/rtspTranscoder').getFfmpegMajor();

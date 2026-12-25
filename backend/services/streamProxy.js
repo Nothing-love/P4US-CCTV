@@ -9,7 +9,7 @@ const http = require('http');
 const https = require('https');
 const net = require('net');
 const { pipeline } = require('stream');
-const k3iBridge = require('./k3iBridge');
+const k3iStream = require('./k3iStream');
 
 const HTTP_TIMEOUT = 8000;
 const SEGMENT_TIMEOUT = 15000;
@@ -118,7 +118,7 @@ function firstVariant(body, baseUrl) {
 }
 
 function buildProxyUrl(originalUrl, proxyBase) {
-  return `${proxyBase}?url=${encodeURIComponent(originalUrl)}`;
+  return `${proxyBase}?url=${encodeURIComponent(k3iStream.hide(originalUrl))}`;   // token relay K3I tak boleh sampai ke klien
 }
 
 // Segmen media = URL yang BUKAN playlist. Playlist = .m3u8/.m3u (query opsional).
@@ -140,9 +140,9 @@ function rewriteM3U8(content, originalBaseUrl, proxyBase) {
     const trimmed = line.trim();
     if (!trimmed) return line;
     if (trimmed.startsWith('#')) {
-      // Init fMP4 (#EXT-X-MAP) & kunci (#EXT-X-KEY) menaruh URL di URI="...":
+      // Init fMP4 (#EXT-X-MAP), kunci, potongan low-latency dll menaruh URL di URI="...":
       // harus ikut diproksi, kalau tidak init segment-nya gagal → fragLoadError.
-      if (/#EXT-X-(MAP|KEY)/i.test(trimmed) && /URI="/i.test(line)) {
+      if (/URI="/i.test(line)) {
         return line.replace(/URI="([^"]+)"/i, (m, uri) => {
           const abs = toAbs(uri);
           return abs ? `URI="${buildProxyUrl(abs, proxyBase)}"` : m;
@@ -197,20 +197,11 @@ async function proxyHLS(req, res) {
       'Referer': parsedTarget.origin,
     };
 
-    // K3I Korlantas streams: send the operator session token + portal Referer
-    // so the VMS accepts the request when it enforces an authenticated session.
-    const k3i = k3iBridge.isK3iHost(parsedTarget.hostname);
-    if (k3i) Object.assign(reqHeaders, await k3iBridge.getStreamHeaders());
-
-    const upstream = await fetchUpstream(targetUrl, {
+    const upstream = await fetchUpstream(k3iStream.sign(targetUrl), {
       headers: reqHeaders,
       responseType: isSegment ? 'stream' : 'text',
       timeout: isSegment ? SEGMENT_TIMEOUT : HTTP_TIMEOUT,
     });
-
-    // On an auth failure from a K3I host, drop the cached token so the next
-    // attempt re-logs in.
-    if (upstream.status === 401 && k3i) k3iBridge.invalidate();
 
     if (upstream.status !== 200) {
       if (isSegment) upstream.data.destroy();
@@ -295,19 +286,6 @@ async function checkStreamHealth(url, linkType) {
   }
 
   const headers = { 'User-Agent': 'P4US-CCTV-HealthCheck/1.0' };
-  try {
-    const host = new URL(url).hostname;
-    if (k3iBridge.isK3iHost(host)) {
-      // Pemeriksaan kesehatan TIDAK boleh memicu login K3I (cegah akun terkunci
-      // dari sisi portal). Tanpa token aktif → lewati probe dan biarkan status
-      // apa adanya (UNKNOWN), jangan ditandai DEAD. Status kamera K3I diperbarui
-      // saat sync manual atau saat user benar-benar memutar streamnya.
-      const h = await k3iBridge.getStreamHeaders({ allowLogin: false });
-      if (!h.Authorization) return { status: 'UNKNOWN', latencyMs: null };
-      Object.assign(headers, h);
-    }
-  } catch {}
-
   // Timeout generous (8s) seperti kesabaran browser; latency <4s = LIVE.
   // Hasil tiap percobaan:
   //   'live'      → 200 + playlist terbaca (#EXTM3U)

@@ -94,7 +94,8 @@ router.post('/health/recheck', authenticate, async (req, res) => {
   const db = getDb();
   const ph = ids.map(() => '?').join(',');
   const cams = db.prepare(
-    `SELECT id, link, link_type FROM cameras WHERE id IN (${ph})`
+    // Kamera K3I dilewati: statusnya dari K3I, tak bisa diuji lewat link katalog.
+    `SELECT id, link, link_type FROM cameras WHERE id IN (${ph}) AND k3i_id IS NULL`
   ).all(...ids);
 
   // Jangan turunkan ke DEAD kamera yang <5 menit lalu terbukti tampil di klien.

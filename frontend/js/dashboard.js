@@ -11,7 +11,7 @@ const state = {
   activeSlot: null,                        // currently focused slot index (0-based)
   activePtzCamId: null,
   healthPollTimer: null,
-  statusFilter: 'all',                     // 'all' | 'online' | 'offline'
+  statusFilter: 'online',                   // 'all' | 'online' | 'offline'
   map: null,
   mapLoaded: false,
 };
@@ -407,7 +407,7 @@ async function addCameraToSlot(cameraId, slotIdx, isAuto = false) {
   showLoading(slotIdx);
 
   try {
-    const info = await api.get(`/api/stream/info/${cameraId}`);
+    const info = await api.get(`/api/stream/info/${cameraId}?hevc=${HEVC}`);
     // Menyimpan slot tak boleh menggagalkan video; auto-retry tak perlu menyimpan.
     if (!isAuto) api.put(`/api/cameras/slots/${slotIdx + 1}`, { cameraId }).catch(() => {});
     if (state.slots[slotIdx]?.camera !== cam) return;   // slot sudah diganti saat menunggu
@@ -439,6 +439,9 @@ function renderEmptySlot(idx) {
   const el = document.getElementById(`slot-${idx}`);
   if (el) el.innerHTML = '<div class="slot-empty"><div class="plus">+</div><div class="hint">Pilih CCTV dari peta</div></div>';
 }
+
+// Browser ini bisa memutar H.265 langsung? (kamera relay K3I banyak yang H.265)
+const HEVC = window.MediaSource?.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.B0"') ? 1 : 0;
 
 // ── Auto-recovery per slot ──────────────────────────────────────────────────
 // Stream bisa gagal sesaat (rate-limit transien, UUID jmlive berputar, upstream
@@ -510,7 +513,7 @@ function failover(idx, cam, info, msg) {
     if (slot.hls) { try { slot.hls.destroy(); } catch {} slot.hls = null; }
     mountVideoStream(idx, cam, {
       streamUrl: bk.streamUrl, playerType: bk.playerType, direct: bk.direct,
-      refreshSec: bk.refreshSec, linkType: bk.linkType, directUrl: bk.directUrl,
+      refreshSec: bk.refreshSec, linkType: bk.linkType,
       accessClass: info.accessClass, backup: null,
     });
     return;
@@ -1191,12 +1194,12 @@ async function syncK3iToken() {
   try {
     const r = await api.post('/api/stream/k3i/token', { token });
     result.style.color = '#4ade80';
-    result.textContent = `Berhasil: ${r.updated ?? 0} kamera diperbarui dari ${r.fetched ?? 0} (koordinat: ${r.withCoords ?? 0}).`;
+    result.textContent = `Berhasil: ${r.online} kamera K3I online (${r.added} baru, ${r.updated} diperbarui). Berlaku sampai ${new Date(r.expiresAt).toLocaleString('id-ID')}.`;
     input.value = '';
     await loadCameras();
   } catch (e) {
     result.style.color = '#f87171';
-    result.textContent = 'Gagal: ' + (e.message || 'error') + ' — pastikan token K3I masih valid.';
+    result.textContent = 'Gagal: ' + (e.message || 'error');
   } finally { btn.disabled = false; }
 }
 

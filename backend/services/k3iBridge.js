@@ -1,227 +1,146 @@
 /**
- * K3I Korlantas bridge.
- * Authenticates to the K3I operator API with configured credentials, caches the
- * session token, and exposes it (plus proper Referer/Origin) so that streams
- * served by K3I hosts can be fetched reliably through the stream proxy.
+ * Sesi & API K3I Korlantas.
  *
- * Auth flow (from the K3I web client):
- *   POST {base}/v1/auth/login   body: { username, password }
- *     -> { data: { accessToken, ... } }
- *   Authenticated requests send header:  Authorization: <accessToken>
- *   Live camera list:  GET {base}/v3/cctv?operation_id=<id>
+ * API CCTV: https://api.k3i-korlantas.id/api/cctv/web (Authorization: Bearer).
+ *   GET /cctv?limit=500&cursor=…   katalog + status online/offline tiap kamera
+ *   GET /cctv/{id}/stream          { url, kind, relay } — URL putar terkini
+ * Token berasal dari sesi browser operator (Sync K3I), atau login .env bila ada.
+ *
+ * Token = akses penuh akun operator: hanya boleh dikirim ke API ini dan relay
+ * K3I (lihat k3iStream.js), jangan pernah sampai ke browser penonton.
  */
 const axios = require('axios');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const config = require('../config');
 
 const PORTAL_ORIGIN = 'https://k3i.korlantas.polri.go.id';
-const TOKEN_TTL_MS = 50 * 60_000; // refresh ~10 min before a typical 1h expiry
-const CACHE_FILE = path.join(os.tmpdir(), 'p4us-k3i-session.json');
+const API = 'https://api.k3i-korlantas.id/api/cctv/web';
+// Di folder db (bukan /tmp) agar sesi tetap ada setelah server reboot.
+const CACHE_FILE = path.join(__dirname, '../db/k3i-session.json');
 // Jeda minimum antar-percobaan login (berapa pun hasilnya) supaya tidak pernah
-// "mengetuk" portal beruntun, mis. saat stream K3I terus membalas 401.
+// "mengetuk" portal beruntun.
 const MIN_LOGIN_INTERVAL_MS = 20_000;
 
-// Token + login-backoff state, persisted across restarts so a restart never
-// re-hammers (and keeps locked) an account the portal has temporarily rejected.
-const persisted = loadState();
-// session.cookie: sebagian deploy K3I memakai AUTH BERBASIS COOKIE (token tidak
-// ada di localStorage, hanya cookie sesi). Kalau cookie di-set, kita kirim
-// sebagai header Cookie alih-alih Authorization.
-let session = { token: persisted.token, expiresAt: persisted.expiresAt, cookie: persisted.cookie };
-let cooldownUntil = persisted.cooldownUntil;
-let consecutiveFailures = persisted.consecutiveFailures;
+let state = { token: null, expiresAt: 0, cooldownUntil: 0, consecutiveFailures: 0 };
+try { state = { ...state, ...JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')) }; } catch { /* belum pernah sync */ }
 let inflightLogin = null;
-let lastLoginAt = 0;   // timestamp percobaan login terakhir (throttle in-memory)
-
-function loadState() {
-  try {
-    const s = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
-    const valid = Date.now() < (s.expiresAt || 0);
-    return {
-      token: (s.token && valid) ? s.token : null,
-      cookie: (s.cookie && valid) ? s.cookie : null,
-      expiresAt: s.expiresAt || 0,
-      cooldownUntil: s.cooldownUntil || 0,
-      consecutiveFailures: s.consecutiveFailures || 0,
-    };
-  } catch {}
-  return { token: null, cookie: null, expiresAt: 0, cooldownUntil: 0, consecutiveFailures: 0 };
-}
+let lastLoginAt = 0;
 
 function saveState() {
-  try {
-    fs.writeFileSync(CACHE_FILE, JSON.stringify({
-      token: session.token, cookie: session.cookie, expiresAt: session.expiresAt,
-      cooldownUntil, consecutiveFailures,
-    }), { mode: 0o600 });
-  } catch {}
+  try { fs.writeFileSync(CACHE_FILE, JSON.stringify(state), { mode: 0o600 }); } catch {}
 }
 
-function isConfigured() {
-  return !!(config.k3i.username && config.k3i.password);
+class K3iError extends Error {
+  constructor(message, status, retryAfter) { super(message); this.status = status; this.retryAfter = retryAfter; }
 }
 
-// Hosts whose streams are served behind the K3I operator session.
-function isK3iHost(host) {
-  return /k3i-korlantas\.id|korlantas\.polri\.go\.id/i.test(host || '');
-}
-
-// Backoff after rejected logins so we don't keep an account locked by hammering.
-function cooldownRemainingMs() {
-  return Math.max(0, cooldownUntil - Date.now());
-}
+function isConfigured() { return !!(config.k3i.username && config.k3i.password); }
+function hasSession() { return !!state.token && Date.now() < state.expiresAt; }
+function sessionExpiresAt() { return hasSession() ? state.expiresAt : null; }
 
 /** Clear the backoff so the next call logs in immediately (manual retry). */
 function resetCooldown() {
-  cooldownUntil = 0;
-  consecutiveFailures = 0;
+  state.cooldownUntil = 0;
+  state.consecutiveFailures = 0;
   saveState();
 }
 
-// Catat kegagalan login → backoff makin lama: 30 menit × kegagalan, maks 3 jam.
-// Dipakai untuk HTTP ditolak MAUPUN error jaringan/timeout, agar portal tidak
-// terus diketuk saat sedang bermasalah (penyebab utama akun terkunci).
-function registerFailure() {
-  consecutiveFailures++;
-  cooldownUntil = Date.now() + Math.min(consecutiveFailures * 30, 180) * 60_000;
+function invalidate() {
+  state.token = null;
+  state.expiresAt = 0;
   saveState();
+}
+
+// Ditolak berulang → tunggu 30, 60, … maks 180 menit agar akun tak terkunci.
+function registerFailure() {
+  state.consecutiveFailures++;
+  state.cooldownUntil = Date.now() + Math.min(state.consecutiveFailures * 30, 180) * 60_000;
+  saveState();
+}
+
+function useToken(jwt) {
+  let exp = 0;
+  try { exp = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString()).exp * 1000; } catch {}
+  if (!exp) throw new K3iError('Token K3I tidak terbaca', 400);
+  if (exp < Date.now()) throw new K3iError('Token K3I sudah kedaluwarsa — login ulang di portal K3I', 400);
+  state = { token: jwt, expiresAt: exp - 60_000, cooldownUntil: 0, consecutiveFailures: 0 };
+  saveState();
+}
+
+/** Terima tempelan apa pun yang memuat token (nilai tbp-token, header, dsb). */
+function setToken(text) {
+  const jwt = (String(text || '').match(/eyJ[\w-]+\.[\w-]+\.[\w-]+/) || [])[0];
+  if (!jwt) throw new K3iError('Token K3I tidak ditemukan di teks yang ditempel', 400);
+  useToken(jwt);
 }
 
 async function login() {
-  if (!isConfigured()) throw new Error('Kredensial K3I belum dikonfigurasi (.env)');
-
-  if (cooldownRemainingMs() > 0) {
-    const mins = Math.ceil(cooldownRemainingMs() / 60000);
-    throw new Error(`Login K3I sedang cooldown (~${mins} menit lagi) setelah ditolak berulang`);
-  }
-  // Throttle: jangan login lagi kalau barusan dicoba (hindari badai login).
-  if (Date.now() - lastLoginAt < MIN_LOGIN_INTERVAL_MS) {
-    throw new Error('Login K3I baru saja dicoba — menunggu sebentar');
-  }
+  if (!isConfigured()) throw new K3iError('Sesi K3I habis — jalankan Sync K3I', 401);
+  const wait = state.cooldownUntil - Date.now();
+  if (wait > 0) throw new K3iError(`Login K3I sedang cooldown (~${Math.ceil(wait / 60000)} menit lagi)`, 401);
+  if (Date.now() - lastLoginAt < MIN_LOGIN_INTERVAL_MS) throw new K3iError('Login K3I baru saja dicoba — menunggu sebentar', 401);
   lastLoginAt = Date.now();
 
-  const url = `${config.k3i.baseUrl}/v1/auth/login`;
   let res;
   try {
-    res = await axios.post(
-      url,
+    res = await axios.post(`${config.k3i.baseUrl}/v1/auth/login`,
       { username: config.k3i.username, password: config.k3i.password },
-      {
-        timeout: 15000,
-        headers: { 'Content-Type': 'application/json', Origin: PORTAL_ORIGIN, Referer: `${PORTAL_ORIGIN}/login` },
-        validateStatus: (s) => s < 500,
-      }
-    );
+      { timeout: 15000, headers: { Origin: PORTAL_ORIGIN, Referer: `${PORTAL_ORIGIN}/login` }, validateStatus: () => true });
   } catch (err) {
-    // Error jaringan / timeout juga dihitung gagal → kena backoff.
     registerFailure();
-    throw new Error(`Login K3I gagal (jaringan): ${err.code || err.message}`);
+    throw new K3iError(`Login K3I gagal (jaringan): ${err.code || err.message}`, 401);
   }
-
-  if (res.status !== 200) {
-    registerFailure();
-    throw new Error(`Login K3I ditolak (HTTP ${res.status})`);
-  }
-
   const token = res.data?.data?.accessToken || res.data?.accessToken;
-  if (!token) {
+  if (res.status !== 200 || !token) {
     registerFailure();
-    throw new Error('Login K3I gagal: accessToken tidak ditemukan di respons');
+    throw new K3iError(`Login K3I ditolak (HTTP ${res.status})`, 401);
   }
-
-  consecutiveFailures = 0;
-  cooldownUntil = 0;
-  session = { token, expiresAt: Date.now() + TOKEN_TTL_MS };
-  saveState();
-  return token;
+  useToken(token);
 }
 
-/** Returns a valid token, logging in (or reusing an in-flight login) as needed. */
 async function getToken() {
-  if (session.token && Date.now() < session.expiresAt) return session.token;
-  if (inflightLogin) return inflightLogin;
-  inflightLogin = login().finally(() => { inflightLogin = null; });
-  return inflightLogin;
-}
-
-/** Force a fresh login on next use (e.g. after a 401 from a stream). */
-function invalidate() {
-  session = { token: null, expiresAt: 0, cookie: null };
-  saveState();
-}
-
-/**
- * Use a token copied from a logged-in K3I browser session (localStorage
- * "tbp-token"), bypassing the username/password login entirely. Handy when the
- * login endpoint is rate-limited: one valid token syncs all coordinates.
- */
-function setToken(value, ttlMs = 55 * 60_000) {
-  const v = String(value || '').trim();
-  // Deteksi: string cookie ("name=value; ...") vs token bearer (JWT/opaque).
-  // Cookie selalu memuat '=' (dan biasanya ';'); token tidak.
-  const isCookie = /[=;]/.test(v);
-  session = isCookie
-    ? { token: null, cookie: v, expiresAt: Date.now() + 6 * 60 * 60_000 } // cookie ~6 jam
-    : { token: v, cookie: null, expiresAt: Date.now() + ttlMs };           // token ~55 mnt
-  consecutiveFailures = 0;
-  cooldownUntil = 0;
-  saveState();
-}
-
-/**
- * Auth headers for fetching a K3I stream. Best-effort: if login fails the
- * caller should still try the request unauthenticated (many K3I HLS streams
- * are open), so this never throws.
- *
- * allowLogin=false → HANYA pakai token yang sudah ada; TIDAK pernah memulai
- * login baru. Dipakai pemeriksaan kesehatan latar agar proses otomatis tak
- * pernah mengetuk portal K3I (mencegah akun terkunci). Login hanya terjadi saat
- * user benar-benar membuka stream K3I atau admin melakukan sync manual.
- */
-async function getStreamHeaders({ allowLogin = true } = {}) {
-  const headers = { Referer: `${PORTAL_ORIGIN}/`, Origin: PORTAL_ORIGIN };
-  const valid = Date.now() < session.expiresAt;
-  if (session.cookie && valid) { headers.Cookie = session.cookie; return headers; }
-  const hasToken = session.token && valid;
-  if (hasToken) { headers.Authorization = session.token; return headers; }
-  if (!allowLogin || !isConfigured()) return headers;
-  try {
-    headers.Authorization = await getToken();
-  } catch {
-    // Stay unauthenticated; open streams still work.
+  if (!hasSession()) {
+    if (!inflightLogin) inflightLogin = login().finally(() => { inflightLogin = null; });
+    await inflightLogin;
   }
-  return headers;
+  return state.token;
 }
 
-/** Raw single-page fetch from the K3I cctv API (returns the full envelope). */
-async function fetchCctvPage(params = {}) {
-  // Auth via cookie (bila di-set) ATAU token bearer (login username/password).
-  const headers = { Referer: `${PORTAL_ORIGIN}/`, Origin: PORTAL_ORIGIN };
-  if (session.cookie && Date.now() < session.expiresAt) headers.Cookie = session.cookie;
-  else headers.Authorization = await getToken();
-  const res = await axios.get(`${config.k3i.baseUrl}/v3/cctv`, {
-    params: { operation_id: config.k3i.operationId, ...params },
-    headers,
-    timeout: 25000,
-    validateStatus: (s) => s < 500,
-  });
-  if (res.status === 401) { invalidate(); throw new Error('Sesi K3I kedaluwarsa (token/cookie ditolak)'); }
-  if (res.status !== 200) throw new Error(`K3I cctv API HTTP ${res.status}`);
-  return res.data;
+async function apiGet(pathname, params) {
+  const token = await getToken();
+  let res;
+  try {
+    res = await axios.get(API + pathname, {
+      params, timeout: 20000, maxRedirects: 0, validateStatus: () => true,
+      headers: { Authorization: `Bearer ${token}`, Origin: PORTAL_ORIGIN, Referer: `${PORTAL_ORIGIN}/` },
+    });
+  } catch (err) { throw new K3iError(`API K3I tidak terjangkau (${err.code || err.message})`, 503); }
+  if (res.status === 200) return res.data;
+  if (res.status === 401) {
+    if (token === state.token) invalidate();
+    throw new K3iError('Sesi K3I habis — jalankan Sync K3I', 401);
+  }
+  throw new K3iError(res.data?.responseMessage || `API K3I HTTP ${res.status}`, res.status, Number(res.headers['retry-after']) || undefined);
 }
 
-/**
- * Fetch the full camera list. The API returns every camera in `data` when a
- * large `limit` is passed (envelope: { data: [...], query: {...} }).
- */
+/** Seluruh katalog (±20 permintaan @500 kamera). */
 async function getCameras() {
-  const env = await fetchCctvPage({ page: 1, limit: 10000 });
-  return Array.isArray(env?.data) ? env.data : (Array.isArray(env) ? env : []);
+  const all = [];
+  let cursor;
+  for (let page = 0; page < 100; page++) {
+    const r = await apiGet('/cctv', { limit: 500, cursor });
+    all.push(...(r.data || []));
+    cursor = r.query?.next_cursor;
+    if (!cursor) return all;
+  }
+  return all;
+}
+
+async function getStream(id) {
+  return (await apiGet(`/cctv/${encodeURIComponent(id)}/stream`)).data;
 }
 
 module.exports = {
-  isConfigured, isK3iHost, invalidate, resetCooldown, setToken,
-  getStreamHeaders, getCameras,
+  K3iError, isConfigured, hasSession, sessionExpiresAt, resetCooldown, setToken, getCameras, getStream,
 };

@@ -7,6 +7,7 @@ const { authenticate } = require('../middleware/authMiddleware');
 const { getDb } = require('../db/database');
 const { ffmpegAvailable } = require('../services/ffmpegCheck');
 const config = require('../config');
+const k3iStream = require('../services/k3iStream');
 
 const router = express.Router();
 
@@ -27,13 +28,17 @@ router.get('/', authenticate, (req, res) => {
 });
 
 // POST /api/recordings/start
-router.post('/start', authenticate, (req, res) => {
+router.post('/start', authenticate, async (req, res) => {
   const { cameraId } = req.body;
   if (!cameraId) return res.status(400).json({ error: 'cameraId required' });
 
   const db = getDb();
-  const camera = db.prepare('SELECT id, name, link, link_type FROM cameras WHERE id = ?').get(cameraId);
+  let camera = db.prepare('SELECT id, name, link, link_type, k3i_id FROM cameras WHERE id = ?').get(cameraId);
   if (!camera) return res.status(404).json({ error: 'Camera not found' });
+  if (camera.k3i_id) {
+    try { camera = { ...camera, link: (await k3iStream.get(camera.k3i_id)).url, link_type: 'HLS' }; }
+    catch (err) { if (camera.link_type === 'K3I') return res.status(503).json({ error: err.message }); }
+  }
 
   const linkType = (camera.link_type || '').toUpperCase();
   const recordable = ['M3U8', 'HLS', 'RTSP', 'HTTP', 'HTTPS'];

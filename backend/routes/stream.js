@@ -10,7 +10,7 @@ const { ffmpegAvailable } = require('../services/ffmpegCheck');
 const transcoder = require('../services/rtspTranscoder');
 const k3iBridge = require('../services/k3iBridge');
 const jmliveResolver = require('../services/jmliveResolver');
-const k3iResolver = require('../services/k3iResolver');
+const k3iStream = require('../services/k3iStream');
 const binaMargaResolver = require('../services/binaMargaResolver');
 const samarindaResolver = require('../services/samarindaResolver');
 const semarangResolver = require('../services/semarangResolver');
@@ -26,11 +26,11 @@ function isCorsOpenHost(host) {
 // Detect the master-playlist video codec (cached). 'h264' plays natively in the
 // browser; 'h265' (HEVC) must be transcoded.
 const codecCache = new Map();
-async function detectCodec(link) {
+async function detectCodec(link) {   // link relay K3I tanpa token; ditandatangani saat diambil
   if (codecCache.has(link)) return codecCache.get(link);
   let codec = 'unknown', answered = false;
   try {
-    const r = await axios.get(link, {
+    const r = await axios.get(k3iStream.sign(link), {
       timeout: 8000,
       headers: { 'User-Agent': 'Mozilla/5.0 (compatible; P4US-CCTV/1.0)' },
       validateStatus: (s) => s < 500,
@@ -54,7 +54,7 @@ router.post('/k3i/sync', authenticate, requireRole('admin', 'superadmin'), async
   try {
     // Manual trigger: clear any login backoff so the user can force a retry.
     k3iBridge.resetCooldown();
-    const result = await require('../services/k3iSync').syncCoordinates();
+    const result = await require('../services/k3iSync').syncCatalog();
     res.json(result);
   } catch (err) {
     res.status(502).json({ error: `Sync K3I gagal: ${err.message}` });
@@ -70,11 +70,10 @@ router.post('/k3i/token', authenticate, requireRole('superadmin'), async (req, r
   }
   try {
     k3iBridge.setToken(token);
-    const result = await require('../services/k3iSync').syncCoordinates();
+    const result = await require('../services/k3iSync').syncCatalog();
     res.json(result);
   } catch (err) {
-    k3iBridge.invalidate();
-    res.status(502).json({ error: `Sync gagal (token mungkin kedaluwarsa): ${err.message}` });
+    res.status(502).json({ error: err.message });
   }
 });
 
@@ -105,15 +104,19 @@ router.get('/transcode/:cameraId/:file', authenticate, async (req, res) => {
     return res.status(503).json({ error: 'FFmpeg tidak terpasang di server' });
   }
 
-  const camera = getDb().prepare(
-    'SELECT id, link, link_type FROM cameras WHERE id = ?'
+  let camera = getDb().prepare(
+    'SELECT id, link, link_type, k3i_id FROM cameras WHERE id = ?'
   ).get(cameraId);
   if (!camera) return res.status(404).json({ error: 'Camera not found' });
+  if (camera.k3i_id && !transcoder.hasSession(cameraId)) {
+    try { camera = { ...camera, link: (await k3iStream.get(camera.k3i_id)).url, link_type: 'HLS' }; }
+    catch (err) { if (camera.link_type === 'K3I') return res.status(503).json({ error: err.message }); }
+  }
 
   const lt = (camera.link_type || '').toUpperCase();
   const isRtsp = lt === 'RTSP' && /^rtsp:\/\//i.test(camera.link);
   const isHls = (lt === 'M3U8' || lt === 'HLS') && /^https?:\/\//i.test(camera.link);
-  if (!isRtsp && !isHls) {
+  if (!isRtsp && !isHls && !transcoder.hasSession(cameraId)) {
     return res.status(400).json({ error: 'Sumber tidak bisa di-transcode' });
   }
 
@@ -304,11 +307,36 @@ function backupKind(bt) {
 router.get('/info/:cameraId', authenticate, async (req, res) => {
   let camera = getDb().prepare(`
     SELECT id, name, link, link_type, host, access_class, health_status,
-           backup_link, backup_link_type, endpoint_kind, refresh_sec, jm_ruas
+           backup_link, backup_link_type, endpoint_kind, refresh_sec, jm_ruas, k3i_id
     FROM cameras WHERE id = ?
   `).get(req.params.cameraId);
 
   if (!camera) return res.status(404).json({ error: 'Camera not found' });
+  const base = `${req.protocol}://${req.get('host')}`;
+
+  // Kamera K3I: minta URL putar ke K3I seperti portalnya. Gagal → kamera lama
+  // masih punya link katalog sendiri (di bawah); kamera khusus K3I tidak.
+  if (camera.k3i_id) {
+    try {
+      const s = await k3iStream.get(camera.k3i_id, { fresh: true });
+      const play = await resolveLink(base, camera.id, s.publicUrl, 'HLS', 'stream', null, null);
+      let backup = null;
+      // Relay H.265 (fMP4): browser yang mampu memutarnya langsung, jauh lebih
+      // ringan daripada transcode di server. Transcode jadi cadangan.
+      if (s.relay && req.query.hevc === '1' && /\/transcode\//.test(play.streamUrl || '')) {
+        backup = { streamUrl: play.streamUrl, playerType: 'hls', direct: false, linkType: 'HLS' };
+        play.streamUrl = `${base}/api/stream/hls?url=${encodeURIComponent(s.publicUrl)}`;
+      }
+      if (play.streamUrl) {
+        return res.json({
+          cameraId: camera.id, name: camera.name, ...play, endpointKind: 'stream',
+          linkType: 'HLS', accessClass: camera.access_class, health: camera.health_status, backup,
+        });
+      }
+    } catch (err) {
+      if (camera.link_type === 'K3I') return res.status(503).json({ error: err.message });
+    }
+  }
 
   // vms.k3i-korlantas.id adalah server HLS (…/<nama>.stream/playlist.m3u8).
   // Sebagian kamera salah dikatalog sbg RTSP dan/atau URL-nya berhenti di
@@ -323,31 +351,15 @@ router.get('/info/:cameraId', authenticate, async (req, res) => {
   // UUID jmlive berputar → ambil URL TERKINI sebelum membangun respons.
   // Prioritas sumber URL segar:
   //  1) Bina Marga (publik, TANPA login/geo-issue dari server ID) — UTAMA jmlive.
-  //  2) K3I by-id (butuh token) — kamera cctv_ yang tak ada di Bina Marga.
-  //  3) trafik.live by jm_ruas — kamera tl_.
+  //  2) trafik.live by jm_ruas — kamera tl_.
   // Semua fallback ke URL katalog bila gagal.
   try {
     if (camera.host === 'jmlive.jasamarga.com') {
       let fresh = await binaMargaResolver.resolveByName(camera.name);          // (1)
-      if (!fresh && /^cctv_/.test(camera.id)) {                                 // (2)
-        const k = await k3iResolver.resolveById(camera.id);
-        if (k && k.link) fresh = k.link;
-      }
-      if (!fresh && camera.jm_ruas) {                                           // (3)
+      if (!fresh && camera.jm_ruas) {                                           // (2)
         fresh = await jmliveResolver.resolveJmlive(camera.jm_ruas, camera.name);
       }
       if (fresh && fresh !== camera.link) camera = { ...camera, link: fresh };
-    } else if (k3iBridge.isK3iHost(camera.host) && /^cctv_/.test(camera.id)) {
-      // Kamera K3I non-jmlive (mis. vms.k3i-korlantas.id / RTSP) → resolver K3I.
-      const fresh = await k3iResolver.resolveById(camera.id);
-      if (fresh && fresh.link && fresh.link !== camera.link) {
-        const newType = fresh.linkType || camera.link_type;
-        let newHost = camera.host;
-        try { newHost = new URL(fresh.link).hostname; } catch {}
-        getDb().prepare('UPDATE cameras SET link = ?, link_type = ?, host = ? WHERE id = ?')
-          .run(fresh.link, newType, newHost, camera.id);
-        camera = { ...camera, link: fresh.link, link_type: newType, host: newHost };
-      }
     } else if (/^samarinda_/.test(camera.id)) {
       // Kamera YouTube harian Samarinda: ID siaran berganti tiap hari → ambil
       // URL embed dgn ID LIVE terkini agar tak hitam keesokan hari.
@@ -360,7 +372,6 @@ router.get('/info/:cameraId', authenticate, async (req, res) => {
     }
   } catch { /* resolver gagal → pakai URL katalog apa adanya */ }
 
-  const base = `${req.protocol}://${req.get('host')}`;
   const primary = await resolveLink(base, camera.id, camera.link, camera.link_type,
     camera.endpoint_kind, camera.refresh_sec, camera.host);
 
@@ -374,7 +385,6 @@ router.get('/info/:cameraId', authenticate, async (req, res) => {
     backup = {
       streamUrl: b.streamUrl, playerType: b.playerType, direct: b.direct,
       refreshSec: b.refreshSec, linkType: camera.backup_link_type || camera.link_type,
-      directUrl: camera.backup_link,
     };
   }
 
@@ -387,7 +397,9 @@ router.get('/info/:cameraId', authenticate, async (req, res) => {
     refreshSec: primary.refreshSec,
     endpointKind: camera.endpoint_kind,
     linkType: camera.link_type,
-    directUrl: camera.link,
+    // Link asli bisa memuat sandi kamera; pemutar hanya
+    // membutuhkannya untuk WSS.
+    directUrl: camera.link_type === 'WSS' ? camera.link : undefined,
     accessClass: camera.access_class,
     health: camera.health_status,
     backup,

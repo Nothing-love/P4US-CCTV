@@ -334,16 +334,14 @@
       </div>
       <div class="modal-body">
         <p style="font-size:12px;color:var(--text-muted);line-height:1.6;margin:0 0 10px">
-          Tempel <b>token</b> ATAU <b>cookie</b> sesi K3I yang sedang login di browser Anda.
-          Server memakainya untuk menarik URL kamera terkini + kredensial yang benar.
-          Tidak disimpan permanen.<br>
-          <b>Cara termudah (cookie):</b> buka k3i.korlantas.polri.go.id → F12 → tab
-          <b>Network</b> → muat ulang → klik salah satu request ke API (mis.
-          <i>cctv</i>) → <b>Headers → Request Headers → Cookie</b> → salin seluruh
-          nilainya, tempel di sini.<br>
-          <b>Atau token:</b> Application → Local Storage → nilai <b>tbp-token</b>.
+          Memakai sesi K3I Anda untuk mengambil daftar kamera online dan memutarnya
+          lewat jalur K3I. Berlaku sampai token habis (±24 jam), lalu ulangi.<br>
+          <b>Cara:</b> buka k3i.korlantas.polri.go.id yang sudah login → F12 →
+          <b>Application → Local Storage</b> → salin nilai <b>tbp-token</b> → tempel di sini.<br>
+          Token ini membuka akun K3I Anda: jangan dibagikan. Server menyimpannya dan
+          tidak pernah mengirimnya ke penonton. Logout dari K3I dapat memutus jalur ini.
         </p>
-        <textarea id="k3i-token-input" rows="4" placeholder="Tempel token ATAU cookie (name=value; …) di sini…"
+        <textarea id="k3i-token-input" rows="4" placeholder="Tempel nilai tbp-token di sini…"
           style="width:100%;box-sizing:border-box;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px;font:12px monospace;resize:vertical"></textarea>
         <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
           <button class="btn-sm" id="btn-k3i-sync">Sinkronkan</button>
@@ -358,8 +356,8 @@
       <div class="map-panel">
         <div id="map"></div>
         <div class="map-filter">
-          <button class="filter-btn active" id="filter-all" data-filter="all">Semua</button>
-          <button class="filter-btn" id="filter-online" data-filter="online">● Online</button>
+          <button class="filter-btn" id="filter-all" data-filter="all">Semua</button>
+          <button class="filter-btn active" id="filter-online" data-filter="online">● Online</button>
           <button class="filter-btn" id="filter-offline" data-filter="offline">● Offline</button>
         </div>
         <div class="map-search">
@@ -430,6 +428,6 @@
 <script src="/js/api.js?v=34"></script>
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.7/hls.min.js"></script>
-<script src="/js/dashboard.js?v=34"></script>
+<script src="/js/dashboard.js?v=35"></script>
 </body>
 </html>

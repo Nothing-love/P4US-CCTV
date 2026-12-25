@@ -28,6 +28,8 @@ async function checkBatch() {
     SELECT id, link, link_type FROM cameras
     WHERE link_type IN ('M3U8','HLS','RTSP')
       AND access_class NOT IN ('NOT_A_STREAM','INTERNAL_PRIVATE')
+      -- Status kamera K3I ditulis k3iSync; dicek sendiri hanya bila sync berhenti.
+      AND (k3i_id IS NULL OR (link_type <> 'K3I' AND COALESCE(last_checked, 0) < unixepoch() - 3600))
     ORDER BY id
     LIMIT ? OFFSET ?
   `).all(BATCH_SIZE, offset);
