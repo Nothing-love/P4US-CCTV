@@ -626,11 +626,10 @@ function mountVideoStream(idx, cam, info) {
   if (Hls.isSupported()) {
     const hls = new Hls({
       enableWorker: true,
-      // Utamakan kelancaran: main ±4 segmen di belakang siaran dan simpan buffer
-      // lebih panjang, supaya jeda jaringan sesaat tidak menghentikan gambar.
+      // Banyak sumber (VMS K3I) hanya menyediakan 2 segmen, jadi jangan minta
+      // mundur lebih jauh dari bawaan hls.js.
       lowLatencyMode: false,
-      liveSyncDurationCount: 4,
-      liveMaxLatencyDurationCount: 12,
+      liveDurationInfinity: true,
       maxBufferLength: 30,
       maxMaxBufferLength: 60,
       backBufferLength: 10,
@@ -707,15 +706,20 @@ function mountVideoStream(idx, cam, info) {
 }
 
 // Pengawas gambar beku: stream bisa berhenti tanpa error apa pun dari hls.js.
-// Gambar diam 20 dtk → pasang ulang kamera itu.
+// Diam 10 dtk → muat ulang di tempat; diam 30 dtk → ganti jalur / pasang ulang.
 setInterval(() => {
   state.slots.forEach((slot, idx) => {
     if (!slot?.video) return;
     const t = slot.video.currentTime;
     if (document.hidden || t !== slot.lastTime) { slot.lastTime = t; slot.stuck = 0; return; }
     slot.stuck = (slot.stuck || 0) + 1;
-    if (slot.stuck === 2) slot.video.play().catch(() => {});
-    if (slot.stuck >= 4) failover(idx, slot.camera, slot.info, 'Gambar berhenti');
+    if (slot.stuck === 2) {
+      const live = slot.hls?.liveSyncPosition;
+      if (live) slot.video.currentTime = live;           // lompat ke siaran terkini
+      slot.hls?.startLoad(-1);
+      slot.video.play().catch(() => {});
+    }
+    if (slot.stuck >= 6) failover(idx, slot.camera, slot.info, 'Gambar berhenti');
   });
 }, 5000);
 
@@ -1000,9 +1004,11 @@ async function deleteRec(id) {
 
 // ─── Health Polling ───────────────────────────────────────────────────────
 function startHealthPoll() {
+  let since = 0;
   state.healthPollTimer = setInterval(async () => {
     try {
-      const { health } = await api.get('/api/cameras/health');
+      const { health, now } = await api.get(`/api/cameras/health?since=${since}`);
+      since = now;                                       // berikutnya hanya yang berubah
       const healthMap = Object.fromEntries(health.map(h => [h.id, h]));
 
       let changed = false;
@@ -1011,6 +1017,7 @@ function startHealthPoll() {
         if (h) {
           cam.health_status = h.health_status;
           cam.health_latency_ms = h.health_latency_ms;
+          cam.k3i_active = h.k3i_active;
           const ns = deriveStatus(cam);
           if (ns !== cam.stream_status) { cam.stream_status = ns; changed = true; }
         }

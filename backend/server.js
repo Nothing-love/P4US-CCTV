@@ -42,7 +42,8 @@ app.use(helmet({
       ],
       connectSrc: [
         "'self'", 'blob:', 'data:',
-        '*.k3i-korlantas.id', '*.jasamarga.com', '*.go.id',
+        // Sumber yang diputar langsung: selaras dgn cspAllows() di routes/stream.js
+        '*.k3i-korlantas.id', '*.urbanaccess.net', '*.go.id',
         'https://*.balitower.co.id:*',
         '*.basemaps.cartocdn.com', '*.cartocdn.com',
         '*.google.com', 'fonts.openmaptiles.org',

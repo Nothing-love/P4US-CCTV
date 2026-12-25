@@ -71,14 +71,16 @@ router.get('/stats', authenticate, (req, res) => {
   res.json(row);
 });
 
-// GET /api/cameras/health  — recent health status for all cameras
+// GET /api/cameras/health?since=<unix> — status kamera yang dicek sejak `since`
 router.get('/health', authenticate, (req, res) => {
-  const health = getDb().prepare(`
-    SELECT id, health_status, health_latency_ms, last_checked
+  const db = getDb();
+  const now = db.prepare('SELECT unixepoch() t').get().t;
+  const health = db.prepare(`
+    SELECT id, health_status, health_latency_ms, k3i_active
     FROM cameras
-    WHERE last_checked IS NOT NULL
-  `).all();
-  res.json({ health });
+    WHERE last_checked >= ?
+  `).all(parseInt(req.query.since, 10) || 0);
+  res.json({ health, now });
 });
 
 // POST /api/cameras/health/recheck — probe ulang kamera tertentu SEKARANG.

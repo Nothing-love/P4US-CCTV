@@ -17,31 +17,33 @@ const semarangResolver = require('../services/semarangResolver');
 
 const router = express.Router();
 
-// Hosts that send CORS "*" so the browser can fetch HLS directly (no proxy hop
-// = minimal buffering). Bali Tower is one such source.
-function isCorsOpenHost(host) {
-  return /(^|\.)balitower\.co\.id$/i.test(host || '');
+// Host yang boleh diputar browser langsung dari sumbernya. HARUS sama dengan
+// connect-src di server.js (CSP memblokir host/port lain).
+function cspAllows(url) {
+  const u = new URL(url);
+  if (/(^|\.)balitower\.co\.id$/.test(u.hostname)) return u.protocol === 'https:';
+  return !u.port && /(^|\.)(k3i-korlantas\.id|urbanaccess\.net|go\.id)$/.test(u.hostname);
 }
 
-// Detect the master-playlist video codec (cached). 'h264' plays natively in the
-// browser; 'h265' (HEVC) must be transcoded.
-const codecCache = new Map();
-async function detectCodec(link) {   // link relay K3I tanpa token; ditandatangani saat diambil
-  if (codecCache.has(link)) return codecCache.get(link);
-  let codec = 'unknown', answered = false;
+// Periksa playlist sekali (di-cache): codec-nya, dan apakah browser boleh
+// mengambilnya langsung (CORS "*", tanpa cookie sesi, bukan relay bertoken).
+const sourceCache = new Map();
+async function inspectSource(link) {
+  if (sourceCache.has(link)) return sourceCache.get(link);
+  const info = { h265: false, direct: false };
   try {
     const r = await axios.get(k3iStream.sign(link), {
       timeout: 8000,
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; P4US-CCTV/1.0)' },
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; P4US-CCTV/1.0)', Origin: 'http://p4us.local' },
       validateStatus: (s) => s < 500,
     });
     const body = String(r.data || '');
-    answered = r.status === 200;
-    if (/avc1/i.test(body)) codec = 'h264';          // prefer H.264 if present
-    else if (/hvc1|hev1/i.test(body)) codec = 'h265';
-  } catch { /* leave unknown */ }
-  if (answered) codecCache.set(link, codec);   // gangguan sesaat jangan diingat selamanya
-  return codec;
+    info.h265 = /hvc1|hev1/i.test(body) && !/avc1/i.test(body);
+    info.direct = r.headers['access-control-allow-origin'] === '*' && !r.headers['set-cookie']
+      && !k3iStream.relayId(link) && cspAllows(link);
+    if (r.status === 200) sourceCache.set(link, info);   // gangguan sesaat jangan diingat selamanya
+  } catch { /* tak terjawab → lewat proxy */ }
+  return info;
 }
 
 // ─── K3I Korlantas bridge ────────────────────────────────────────────────────
@@ -263,7 +265,7 @@ router.get('/still', authenticateMedia, async (req, res) => {
 });
 
 // Menentukan cara memutar satu link (dipakai untuk link primer DAN backup).
-async function resolveLink(base, camId, link, linkType, kind, refreshSec, camHost) {
+async function resolveLink(base, camId, link, linkType, kind, refreshSec, hevc) {
   const lt = (linkType || '').toUpperCase();
   const k = (kind || 'stream').toLowerCase();
   const transcodeUrl = `${base}/api/stream/transcode/${encodeURIComponent(camId)}/index.m3u8`;
@@ -275,15 +277,15 @@ async function resolveLink(base, camId, link, linkType, kind, refreshSec, camHos
     return { streamUrl: link, playerType: 'frame', direct: false, refreshSec: null };
   }
   if (lt === 'M3U8' || lt === 'HLS') {
-    // Deteksi codec untuk SEMUA host: H.265/HEVC tak bisa didekode browser →
-    // transcode via FFmpeg bila ada, agar benar-benar keluar gambar.
-    const codec = await detectCodec(link);
-    if (codec === 'h265') {
-      if (ffmpegAvailable()) return { streamUrl: transcodeUrl, playerType: 'hls', direct: false };
-      return { streamUrl: null, playerType: 'rtsp', direct: false };   // tak bisa diputar tanpa FFmpeg
-    }
-    if (isCorsOpenHost(camHost)) return { streamUrl: link, playerType: 'hls', direct: true };
-    return { streamUrl: `${base}/api/stream/hls?url=${encodeURIComponent(link)}`, playerType: 'hls', direct: false };
+    // Urutan dari yang paling ringan: langsung dari sumber → proxy → transcode.
+    // Jalur berikutnya jadi backup yang dipakai pemutar bila yang pertama gagal.
+    const src = await inspectSource(link);
+    const proxy = { streamUrl: `${base}/api/stream/hls?url=${encodeURIComponent(link)}`, playerType: 'hls', direct: false };
+    const transcode = ffmpegAvailable() ? { streamUrl: transcodeUrl, playerType: 'hls', direct: false } : null;
+    if (src.h265 && !hevc) return transcode || { streamUrl: null, playerType: 'rtsp', direct: false };
+    const backup = src.h265 ? transcode : proxy;
+    if (src.direct) return { streamUrl: link, playerType: 'hls', direct: true, backup };
+    return src.h265 ? { ...proxy, backup } : proxy;
   }
   if (lt === 'MJPEG') return { streamUrl: `${base}/api/stream/mjpeg?url=${encodeURIComponent(link)}`, playerType: 'mjpeg', direct: false };
   if (lt === 'WSS') return { streamUrl: link, playerType: 'wss', direct: false };
@@ -313,24 +315,18 @@ router.get('/info/:cameraId', authenticate, async (req, res) => {
 
   if (!camera) return res.status(404).json({ error: 'Camera not found' });
   const base = `${req.protocol}://${req.get('host')}`;
+  const hevc = req.query.hevc === '1';   // browser penonton bisa memutar H.265
 
   // Kamera K3I: minta URL putar ke K3I seperti portalnya. Gagal → kamera lama
   // masih punya link katalog sendiri (di bawah); kamera khusus K3I tidak.
   if (camera.k3i_id) {
     try {
       const s = await k3iStream.get(camera.k3i_id, { fresh: true });
-      const play = await resolveLink(base, camera.id, s.publicUrl, 'HLS', 'stream', null, null);
-      let backup = null;
-      // Relay H.265 (fMP4): browser yang mampu memutarnya langsung, jauh lebih
-      // ringan daripada transcode di server. Transcode jadi cadangan.
-      if (s.relay && req.query.hevc === '1' && /\/transcode\//.test(play.streamUrl || '')) {
-        backup = { streamUrl: play.streamUrl, playerType: 'hls', direct: false, linkType: 'HLS' };
-        play.streamUrl = `${base}/api/stream/hls?url=${encodeURIComponent(s.publicUrl)}`;
-      }
+      const play = await resolveLink(base, camera.id, s.publicUrl, 'HLS', 'stream', null, hevc);
       if (play.streamUrl) {
         return res.json({
           cameraId: camera.id, name: camera.name, ...play, endpointKind: 'stream',
-          linkType: 'HLS', accessClass: camera.access_class, health: camera.health_status, backup,
+          linkType: 'HLS', accessClass: camera.access_class, health: camera.health_status,
         });
       }
     } catch (err) {
@@ -373,15 +369,13 @@ router.get('/info/:cameraId', authenticate, async (req, res) => {
   } catch { /* resolver gagal → pakai URL katalog apa adanya */ }
 
   const primary = await resolveLink(base, camera.id, camera.link, camera.link_type,
-    camera.endpoint_kind, camera.refresh_sec, camera.host);
+    camera.endpoint_kind, camera.refresh_sec, hevc);
 
-  let backup = null;
+  let backup = primary.backup || null;
   if (camera.backup_link) {
-    let bHost = camera.host;
-    try { bHost = new URL(camera.backup_link).hostname; } catch {}
     const b = await resolveLink(base, camera.id + '_bk', camera.backup_link,
       camera.backup_link_type || camera.link_type, backupKind(camera.backup_link_type),
-      camera.refresh_sec, bHost);
+      camera.refresh_sec, hevc);
     backup = {
       streamUrl: b.streamUrl, playerType: b.playerType, direct: b.direct,
       refreshSec: b.refreshSec, linkType: camera.backup_link_type || camera.link_type,
